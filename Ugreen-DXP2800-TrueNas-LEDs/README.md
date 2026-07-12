@@ -233,6 +233,14 @@ Choose a dedicated dataset, for example:
 /mnt/ssd-pool/system/ugreen-truenas-leds
 ```
 
+The dataset must be a root-owned Generic/POSIX dataset (POSIX ACL type),
+not an SMB-preset dataset. SMB datasets use NFSv4 ACLs: inherited NFSv4
+access entries are not visible in the POSIX mode bits this tool validates,
+and a Restricted ACL mode can reject `chmod` outright. Place the recovery
+journal on a directory tree with no additional ACL entries; the tool's
+owner/mode checks are not intended to validate arbitrary inherited NFSv4
+ACLs.
+
 Copy the repository there and secure it:
 
 ```bash
@@ -381,6 +389,11 @@ sudo python3 ugreen_leds.py recover-power-rgb \
   --execute \
   --acknowledge "I UNDERSTAND THIS WRITES THE LED CONTROLLER"
 ```
+
+Automated recovery for the initial validation restores only the original
+power-LED RGB. If an RGB command unexpectedly alters another status field,
+the program retains the pending journal and refuses to guess at a
+multi-command restoration; that situation requires manual inspection.
 
 The recovery command refuses a journal created during a different Linux boot.
 A stale previous-boot journal must be inspected manually; it is not replayed

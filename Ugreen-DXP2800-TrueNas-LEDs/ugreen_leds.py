@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from typing import Iterator, Sequence
 
 
-PROJECT_VERSION = "0.1.0"
+PROJECT_VERSION = "0.1.3"
 SCHEMA_VERSION = 1
 PACKET_FORMAT_VERSION = 1
 
@@ -145,6 +145,15 @@ class LedStatus:
         return self.total_period_ms - self.on_period_ms
 
     @property
+    def timing_consistent(self) -> bool:
+        """
+        Whether the reported timing fields form a representable blink/breath
+        configuration. Timing bytes may be stale in plain on/off modes; an
+        inconsistency is reported, never treated as a protocol failure.
+        """
+        return self.on_period_ms <= self.total_period_ms
+
+    @property
     def rgb(self) -> tuple[int, int, int]:
         return self.red, self.green, self.blue
 
@@ -161,6 +170,7 @@ class LedStatus:
                 "total_period_ms": self.total_period_ms,
                 "on_period_ms": self.on_period_ms,
                 "off_period_ms": self.off_period_ms,
+                "timing_consistent": self.timing_consistent,
                 "checksum": f"0x{self.checksum:04x}",
             },
         }
@@ -344,7 +354,7 @@ def build_write_packet(
     body.extend(checksum.to_bytes(2, "big"))
 
     if len(body) != WRITE_PAYLOAD_LENGTH:
-        raise AssertionError("Internal packet-length error")
+        raise UgreenError("Internal packet-length error")
 
     return led_id, bytes(body)
 
@@ -440,10 +450,9 @@ def parse_status(
     total_period_ms = int.from_bytes(raw[5:7], "big")
     on_period_ms = int.from_bytes(raw[7:9], "big")
 
-    if on_period_ms > total_period_ms:
-        raise UgreenError(
-            "Invalid timing response: on-period exceeds total period"
-        )
+    # Upstream accepts any checksummed response with a recognized mode.
+    # Timing bytes may be stale in plain on/off modes, so an inconsistent
+    # on/total pair is surfaced via LedStatus.timing_consistent, not rejected.
 
     return LedStatus(
         led_id=led_id,
@@ -459,42 +468,65 @@ def parse_status(
     )
 
 
+def _expect_equal(actual: object, expected: object, test_name: str) -> None:
+    """
+    Explicit known-answer comparison.
+
+    Deliberately not a bare `assert`: assertions are stripped under
+    `python3 -O` / PYTHONOPTIMIZE, which would silently disable this
+    pre-write safety gate in the executing process.
+    """
+    if actual != expected:
+        raise UgreenError(
+            f"Known-answer self-test failed: {test_name}: "
+            f"expected {expected!r}, got {actual!r}"
+        )
+
+
 def run_known_answer_self_tests() -> list[str]:
     """Validate the exact packet builder and status decoder in this process."""
     passed: list[str] = []
 
     command, payload = build_onoff_packet(LED_IDS["power"], True)
-    assert command == 0x00
-    assert payload == bytes.fromhex(
-        "00 a0 01 00 00 03 01 00 00 00 00 a5"
+    _expect_equal(command, 0x00, "power/on command register")
+    _expect_equal(
+        payload,
+        bytes.fromhex("00 a0 01 00 00 03 01 00 00 00 00 a5"),
+        "power/on packet",
     )
     passed.append("power/on packet")
 
     command, payload = build_onoff_packet(LED_IDS["network"], True)
-    assert command == 0x01
-    assert payload == bytes.fromhex(
-        "01 a0 01 00 00 03 01 00 00 00 00 a5"
+    _expect_equal(command, 0x01, "network/on command register")
+    _expect_equal(
+        payload,
+        bytes.fromhex("01 a0 01 00 00 03 01 00 00 00 00 a5"),
+        "network/on checksum excludes LED ID",
     )
     passed.append("network/on checksum excludes LED ID")
 
     command, payload = build_rgb_packet(
         LED_IDS["disk1"], 0x12, 0x34, 0x56
     )
-    assert command == 0x02
-    assert payload == bytes.fromhex(
-        "02 a0 01 00 00 02 12 34 56 00 01 3f"
+    _expect_equal(command, 0x02, "disk1/RGB command register")
+    _expect_equal(
+        payload,
+        bytes.fromhex("02 a0 01 00 00 02 12 34 56 00 01 3f"),
+        "disk1/RGB multi-parameter packet",
     )
     passed.append("disk1/RGB multi-parameter packet")
 
     sample = bytes.fromhex("02 b4 ff 00 ff 03 e8 01 90 04 30")
     status = parse_status(LED_IDS["power"], sample)
-    assert status.mode == "blink"
-    assert status.brightness == 180
-    assert status.rgb == (255, 0, 255)
-    assert status.total_period_ms == 1000
-    assert status.on_period_ms == 400
-    assert status.off_period_ms == 600
-    assert status.checksum == 0x0430
+    _expect_equal(status.mode, "blink", "documented sample mode")
+    _expect_equal(status.brightness, 180, "documented sample brightness")
+    _expect_equal(status.rgb, (255, 0, 255), "documented sample RGB")
+    _expect_equal(
+        status.total_period_ms, 1000, "documented sample total period"
+    )
+    _expect_equal(status.on_period_ms, 400, "documented sample on period")
+    _expect_equal(status.off_period_ms, 600, "documented sample off period")
+    _expect_equal(status.checksum, 0x0430, "documented sample checksum")
     passed.append("documented status response")
 
     return passed
@@ -685,36 +717,145 @@ def print_status(status: LedStatus) -> None:
     print(f"  cycle:      {status.total_period_ms} ms")
     print(f"  on:         {status.on_period_ms} ms")
     print(f"  off:        {status.off_period_ms} ms")
+    if not status.timing_consistent:
+        print(
+            "  warning:    on-period exceeds total period; "
+            "raw checksummed response retained"
+        )
     print(f"  checksum:   0x{status.checksum:04x}")
 
 
-def _safe_state_directory(path: Path) -> Path:
-    if not path.is_absolute():
-        fail("Journal directory must be an absolute path under /mnt.")
+JOURNAL_ROOT = Path("/mnt")
 
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    resolved = path.resolve(strict=True)
+
+def _safe_state_directory(path: Path, *, root: Path = JOURNAL_ROOT) -> Path:
+    """
+    Validate a journal state directory and create only its final component.
+
+    Validation happens before any filesystem mutation: an invalid path must
+    not leave directories behind. The parent must already exist (the tool
+    never builds ancestor chains as root), must resolve beneath the journal
+    root even through symlinks, and both parent and leaf must be root-owned
+    with safe permissions. The leaf must have mode exactly 0700 (enforced,
+    and normalized after creation) because the journal authorizes recovery
+    hardware writes.
+    """
+    if not path.is_absolute():
+        fail(f"Journal directory must be an absolute path under {root}.")
+
+    normalized = Path(os.path.normpath(os.fspath(path)))
 
     try:
-        resolved.relative_to("/mnt")
+        normalized.relative_to(root)
     except ValueError:
-        fail("Journal directory must resolve beneath /mnt.")
+        fail(f"Journal directory must be lexically beneath {root}.")
 
-    info = resolved.stat()
+    if normalized.name in {"", ".", ".."} or normalized == root:
+        fail("Invalid journal directory name.")
+
+    parent = normalized.parent
+
+    try:
+        resolved_parent = parent.resolve(strict=True)
+    except OSError as exc:
+        fail(f"Journal parent directory must already exist: {parent}: {exc}")
+
+    try:
+        resolved_parent.relative_to(root)
+    except ValueError:
+        fail(f"Journal parent resolves outside {root}: {resolved_parent}")
+
+    parent_info = resolved_parent.stat()
+    if parent_info.st_uid != 0:
+        fail(f"Journal parent must be owned by root: {resolved_parent}")
+    if parent_info.st_mode & 0o022:
+        fail(
+            "Journal parent must not be group- or world-writable: "
+            f"{resolved_parent}"
+        )
+
+    resolved = resolved_parent / normalized.name
+
+    try:
+        info = resolved.lstat()
+    except FileNotFoundError:
+        created = False
+        directory_fd = None
+        try:
+            os.mkdir(resolved, mode=0o700)
+            created = True
+
+            # Operate on the opened directory object rather than the path:
+            # fchmod()/fstat() cannot be redirected by a path substitution,
+            # and a failed normalization can be rolled back cleanly.
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+
+            directory_fd = os.open(resolved, flags)
+            os.fchmod(directory_fd, 0o700)
+            info = os.fstat(directory_fd)
+        except OSError as exc:
+            if directory_fd is not None:
+                os.close(directory_fd)
+            if created:
+                # Do not leave a half-configured directory behind, e.g.
+                # when chmod is rejected by a Restricted NFSv4 ACL mode.
+                try:
+                    os.rmdir(resolved)
+                except OSError:
+                    pass
+            fail(f"Cannot create journal directory {resolved}: {exc}")
+        else:
+            os.close(directory_fd)
+
+    if stat.S_ISLNK(info.st_mode):
+        fail(f"Journal directory must not be a symbolic link: {resolved}")
+
+    if not stat.S_ISDIR(info.st_mode):
+        fail(f"Journal path is not a directory: {resolved}")
+
     if info.st_uid != 0:
         fail(f"Journal directory must be owned by root: {resolved}")
 
-    if info.st_mode & 0o022:
+    permissions = stat.S_IMODE(info.st_mode)
+    if permissions != 0o700:
         fail(
-            "Journal directory must not be group- or world-writable: "
-            f"{resolved}"
+            "Journal directory must have mode 0700: "
+            f"{resolved} currently has {permissions:#05o}"
         )
 
     return resolved
 
 
+def _existing_state_directory(path: Path, *, root: Path = JOURNAL_ROOT) -> Path:
+    """Non-mutating validator for read-only journal display."""
+    if not path.is_absolute():
+        fail("Journal directory must be absolute.")
+
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError as exc:
+        fail(f"Cannot resolve journal directory: {exc}")
+
+    try:
+        resolved.relative_to(root)
+    except ValueError:
+        fail(f"Journal directory must be beneath {root}.")
+
+    if not resolved.is_dir():
+        fail(f"Journal path is not a directory: {resolved}")
+
+    return resolved
+
+
 def write_json_atomically(path: Path, document: dict[str, object]) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # A low-level atomic writer must not silently create filesystem
+    # structure, especially as root. Callers validate the directory first
+    # via _safe_state_directory().
+    if not path.parent.is_dir():
+        fail(f"Journal parent does not exist: {path.parent}")
+
     temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
     payload = (
         json.dumps(document, indent=2, sort_keys=True) + "\n"
@@ -1189,8 +1330,20 @@ def cmd_roundtrip_rgb(args: argparse.Namespace) -> int:
                     journal,
                     final_status=restored,
                     outcome="restored_after_test_failure",
-                    error_message=str(test_error),
+                    error_message=(
+                        "KeyboardInterrupt"
+                        if isinstance(test_error, KeyboardInterrupt)
+                        else str(test_error)
+                    ),
                 )
+                if isinstance(test_error, KeyboardInterrupt):
+                    # Cleanup succeeded; preserve interrupt semantics so
+                    # main() exits with status 130.
+                    print(
+                        "Interrupted; original power LED state was restored.",
+                        file=sys.stderr,
+                    )
+                    raise test_error
                 raise UgreenError(
                     "The temporary write test failed, but the original power "
                     f"LED state was restored successfully: {test_error}"
@@ -1304,7 +1457,7 @@ def cmd_recover_power_rgb(args: argparse.Namespace) -> int:
 
 
 def cmd_journal_show(args: argparse.Namespace) -> int:
-    journal_dir = args.journal_dir
+    journal_dir = _existing_state_directory(args.journal_dir)
     pending, completed = journal_paths(journal_dir)
 
     found = False
@@ -1448,7 +1601,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("ERROR: interrupted", file=sys.stderr)
         return 130
-    except (UgreenError, OSError, ValueError, AssertionError) as exc:
+    except (UgreenError, OSError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
