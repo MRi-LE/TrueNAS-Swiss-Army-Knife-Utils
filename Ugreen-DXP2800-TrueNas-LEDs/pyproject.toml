@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ugreen-truenas-leds"
+version = "0.1.0"
+description = "Safety-focused UGREEN DXP2800 LED research utility for TrueNAS SCALE"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [
+  { name = "Michael Richter" }
+]
+keywords = ["ugreen", "dxp2800", "truenas", "i2c", "led"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: System Administrators",
+  "Programming Language :: Python :: 3",
+  "Operating System :: POSIX :: Linux",
+  "Topic :: System :: Hardware",
+]
+
+[project.scripts]
+ugreen-leds = "ugreen_leds:main"
+
+[tool.setuptools]
+py-modules = ["ugreen_leds"]

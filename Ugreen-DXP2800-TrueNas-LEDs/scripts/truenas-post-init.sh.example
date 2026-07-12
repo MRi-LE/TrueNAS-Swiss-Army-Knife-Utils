@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+#
+# EXAMPLE ONLY — do not enable until the read probe has passed.
+#
+# This script loads only the stock TrueNAS i2c-dev module and runs the
+# offline packet self-test. It does not query or change an LED.
+#
+set -euo pipefail
+
+project_dir="/mnt/REPLACE_POOL/REPLACE_DATASET/ugreen-truenas-leds"
+log_file="/var/log/ugreen-leds-post-init.log"
+
+exec >>"$log_file" 2>&1
+
+printf '%s loading stock i2c-dev module\n' "$(date --iso-8601=seconds)"
+modprobe i2c-dev
+
+printf '%s running offline known-answer tests\n' "$(date --iso-8601=seconds)"
+python3 "$project_dir/ugreen_leds.py" self-test
+
+printf '%s post-init validation complete\n' "$(date --iso-8601=seconds)"
